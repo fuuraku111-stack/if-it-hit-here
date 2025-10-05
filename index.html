@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>If It Hit Here — NASA Space Apps 2025 Dashboard</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@turf/turf@6/turf.min.js"></script>
+
+<style>
+html,body{margin:0;height:100%;background:#000;color:#fff;font-family:system-ui,Arial}
+#panel{position:fixed;top:0;left:0;right:0;z-index:1000;background:#111a;backdrop-filter:blur(6px);
+  padding:8px 12px;text-align:center;transition:max-height .4s ease;overflow:hidden}
+#panel.collapsed{max-height:40px;overflow:hidden}
+#toggle{background:#333;color:#fff;border:none;border-radius:6px;padding:4px 8px;cursor:pointer;margin-left:8px;font-size:12px}
+input,button{padding:8px 10px;border:none;border-radius:6px;margin:3px}
+input{background:#1c1c26;color:#fff;width:220px}
+button.main{background:#ff6600;color:#fff;cursor:pointer}
+button.main:hover{background:#ff8822}
+#summary{margin-top:6px;font-size:14px;line-height:1.5;max-width:850px;margin-inline:auto;text-align:left}
+#map{position:absolute;top:0;bottom:0;left:0;right:0}
+.infoBox{background:#111c;padding:10px;border-radius:8px;font-size:13px;line-height:1.4}
+.damage-popup{position:fixed;pointer-events:none;background:rgba(0,0,0,0.7);color:#fff;padding:6px 10px;
+  border-radius:6px;font-size:13px;z-index:2000;display:none;}
+.legend{position:fixed;bottom:10px;left:10px;background:#111c;border-radius:8px;
+  padding:8px 10px;font-size:13px;line-height:1.5;}
+.legend div{display:flex;align-items:center;margin:2px 0}
+.legend span{width:16px;height:16px;display:inline-block;margin-right:6px;border-radius:3px}
+#dataButtons{margin-top:8px}
+.dataBtn{background:#333;color:#fff;border:1px solid #555;border-radius:5px;padding:6px 10px;margin:4px;cursor:pointer}
+.dataBtn:hover{background:#444}
+.modal{display:none;position:fixed;z-index:3000;left:0;top:0;width:100%;height:100%;
+  background-color:rgba(0,0,0,0.8);backdrop-filter:blur(4px);overflow:auto;}
+.modal-content{background:#111;margin:60px auto;padding:20px;border-radius:8px;width:80%;max-width:900px;
+  border:1px solid #333;color:#fff;font-size:14px;}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+th,td{border:1px solid #333;padding:6px 10px;text-align:left}
+th{background:#222}
+.close{float:right;font-size:20px;font-weight:bold;cursor:pointer;color:#f66}
+.close:hover{color:#faa}
+</style>
+</head>
+<body>
+
+<div id="panel">
+  <div style="display:flex;justify-content:center;align-items:center;flex-wrap:wrap;gap:6px">
+    <b>☄️ If It Hit Here — NASA Space Apps 2025</b>
+    <input id="city" placeholder="Enter city (e.g. Kamloops)">
+    <button class="main" onclick="simulate()">Analyze Impact</button>
+    <button id="toggle" onclick="togglePanel()">Hide Panel</button>
+  </div>
+  <div id="summary"></div>
+  <div id="dataButtons">
+    <button class="dataBtn" onclick="openModal('nasaModal')">🛰 NASA Asteroid Data</button>
+    <button class="dataBtn" onclick="openModal('osmModal')">🏥 OSM Critical Facilities</button>
+  </div>
+</div>
+
+<div id="map"></div>
+<div class="legend">
+  <b>Damage Zones</b><br>
+  <div><span style="background:#ff3300"></span>Severe: major structural failure</div>
+  <div><span style="background:#ff6600"></span>Moderate: infrastructure stress</div>
+  <div><span style="background:#ffaa00"></span>Light: broken windows, debris</div>
+</div>
+
+<div id="damagePopup" class="damage-popup"></div>
+
+<!-- Modals -->
+<div id="nasaModal" class="modal">
+  <div class="modal-content">
+    <span class="close" onclick="closeModal('nasaModal')">&times;</span>
+    <h3>NASA Near-Earth Object Data</h3>
+    <p>
+      Data from the <b>NASA Near-Earth Object Web Service (NeoWs)</b> tracks real asteroids that pass close to Earth.  
+      Each entry includes <b>size</b>, <b>velocity</b>, <b>distance of approach</b>, and <b>orbital parameters</b>.  
+      We use this to calculate energy, crater size, and potential damage zones for visualization.
+    </p>
+    <p>
+      Asteroid kinetic energy (<b>E = ½mv²</b>) is converted to TNT megatons and earthquake magnitude estimates.  
+      This enables realistic scenario modeling for decision makers.
+    </p>
+    <div id="nasaTable"></div>
+  </div>
+</div>
+
+<div id="osmModal" class="modal">
+  <div class="modal-content">
+    <span class="close" onclick="closeModal('osmModal')">&times;</span>
+    <h3>OpenStreetMap Critical Facilities</h3>
+    <p>
+      Live data from <b>OpenStreetMap (Overpass API)</b> identifies nearby <b>hospitals, schools, fire, and police stations</b>.  
+      • 🟥 Hospitals & clinics — red markers<br>
+      • 🟦 Schools & community centres — cyan<br>
+      • 🟧 Fire & police — orange
+    </p>
+    <div id="osmTable"></div>
+  </div>
+</div>
+
+<script>
+const map=L.map('map').setView([20,0],2);
+const $=id=>document.getElementById(id);
+let layerImpact,layerFacilities,impactCenter=null,impactZones=null;
+const API_KEY="ylwJ9YoqNWLGQt93JGyXgKrPCaXaBoZzLTpphH3u";
+
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);
+L.tileLayer('https://basemap.nationalmap.gov/arcgis/rest/services/USGSShadedReliefOnly/MapServer/tile/{z}/{y}/{x}',
+ {attribution:'USGS National Map',opacity:0.4}).addTo(map);
+L.tileLayer.wms("https://maps.worldpop.org/geoserver/ows",
+ {layers:"ppp_2020_1km_Aggregated",format:"image/png",transparent:true,opacity:0.35}).addTo(map);
+L.tileLayer.wms("https://www.gebco.net/data_and_products/gebco_web_services/web_map_service/mapserv",
+ {layers:"GEBCO_2023_Grid",format:"image/png",transparent:true,opacity:0.45}).addTo(map);
+
+function togglePanel(){
+  const p=$("panel");
+  if(p.classList.toggle("collapsed"))$("toggle").innerText="Show Panel";
+  else $("toggle").innerText="Hide Panel";
+}
+function openModal(id){$(id).style.display="block";}
+function closeModal(id){$(id).style.display="none";}
+
+async function geocode(city){
+  const r=await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(city)}`);
+  const j=await r.json();
+  if(!j[0])throw new Error("City not found");
+  return [parseFloat(j[0].lat),parseFloat(j[0].lon)];
+}
+
+function computeImpact(d,v,rho=3000){
+  const r=d/2,m=(4/3)*Math.PI*Math.pow(r,3)*rho,E=0.5*m*v*v;
+  return {E,Mw:(Math.log10(E)-4.8)/1.5,severe_km:Math.log10(E)/8};
+}
+
+function drawImpact(lat,lon,res,city){
+  if(layerImpact) map.removeLayer(layerImpact);
+  const g=L.layerGroup();
+  impactCenter=[lat,lon];
+  impactZones=[
+    {radius:res.severe_km*0.6,label:"Severe",color:"#ff3300"},
+    {radius:res.severe_km,label:"Moderate",color:"#ff6600"},
+    {radius:res.severe_km*1.5,label:"Light",color:"#ffaa00"}
+  ];
+  [...impactZones].reverse().forEach(z=>{
+    const circle=turf.circle([lon,lat],z.radius,{steps:96,units:"kilometers"});
+    L.geoJSON(circle,{style:{color:z.color,fillColor:z.color,fillOpacity:0.25,weight:2}}).addTo(g);
+  });
+  const marker=L.circleMarker([lat,lon],{radius:6,color:"#00aaff",fillColor:"#00ccff",fillOpacity:.9}).addTo(g);
+  marker.bindPopup(`<div class='infoBox'><b>${city}</b><br>
+     Impact Energy: ${(res.E/1e15).toFixed(2)} PJ<br>
+     Eq. Magnitude: ${res.Mw.toFixed(1)}<br>
+     Severe Radius: ${res.severe_km.toFixed(1)} km</div>`);
+  g.addTo(map); layerImpact=g;
+  const bounds=turf.circle([lon,lat],res.severe_km*1.5,{steps:64,units:'kilometers'});
+  map.fitBounds(L.geoJSON(bounds).getBounds(),{padding:[50,50]});
+}
+
+map.on("mousemove",e=>{
+  if(!impactCenter)return;
+  const popup=$("damagePopup");
+  const d=haversine(impactCenter[0],impactCenter[1],e.latlng.lat,e.latlng.lng);
+  let msg="";
+  if(d<=impactZones[0].radius) msg="🟥 Severe Damage Zone";
+  else if(d<=impactZones[1].radius) msg="🟧 Moderate Damage Zone";
+  else if(d<=impactZones[2].radius) msg="🟨 Light Damage Zone";
+  else msg="";
+  if(msg){
+    popup.style.display="block";
+    popup.innerHTML=msg;
+    popup.style.left=(e.originalEvent.clientX+15)+"px";
+    popup.style.top=(e.originalEvent.clientY+15)+"px";
+  }else popup.style.display="none";
+});
+map.on("mouseout",()=>$("damagePopup").style.display="none");
+
+async function getAsteroid(){
+  const today=new Date().toISOString().split("T")[0];
+  const r=await fetch(`https://api.nasa.gov/neo/rest/v1/feed?start_date=${today}&api_key=${API_KEY}`);
+  const j=await r.json();
+  if(!j.near_earth_objects)throw new Error("NASA feed empty");
+  const days=Object.keys(j.near_earth_objects);
+  const neos=j.near_earth_objects[days[0]];
+  const pick=neos[Math.floor(Math.random()*neos.length)];
+  const d=pick.estimated_diameter?.meters?.estimated_diameter_max||120;
+  const v=pick.close_approach_data?.[0]?.relative_velocity?.kilometers_per_second*1000||17000;
+  populateNasaTable(neos);
+  return {name:pick.name,diameter:d,velocity:v};
+}
+
+function populateNasaTable(neos){
+  let html="<table><tr><th>Name</th><th>Diameter (m)</th><th>Velocity (km/s)</th><th>Miss Dist (km)</th></tr>";
+  neos.slice(0,10).forEach(n=>{
+    const d=n.estimated_diameter.meters.estimated_diameter_max.toFixed(1);
+    const v=n.close_approach_data[0]?.relative_velocity.kilometers_per_second;
+    const dist=n.close_approach_data[0]?.miss_distance.kilometers;
+    html+=`<tr><td>${n.name}</td><td>${d}</td><td>${parseFloat(v).toFixed(1)}</td><td>${parseFloat(dist).toFixed(0)}</td></tr>`;
+  });
+  $("nasaTable").innerHTML=html+"</table>";
+}
+
+async function getFacilities(lat,lon,r_km){
+  const r_m=r_km*1000;
+  const q=`[out:json][timeout:30];
+  (
+    node["amenity"~"hospital|clinic|school|community_centre|fire_station|police"](around:${r_m},${lat},${lon});
+    way["amenity"~"hospital|clinic|school|community_centre|fire_station|police"](around:${r_m},${lat},${lon});
+    relation["amenity"~"hospital|clinic|school|community_centre|fire_station|police"](around:${r_m},${lat},${lon});
+  );
+  out center;`;
+  const r=await fetch("https://overpass-api.de/api/interpreter",{method:"POST",body:q});
+  const j=await r.json();
+  populateOsmTable(j.elements);
+  return Array.isArray(j.elements)?j.elements:[];
+}
+
+function populateOsmTable(fac){
+  let html="<table><tr><th>Name</th><th>Type</th><th>Latitude</th><th>Longitude</th></tr>";
+  fac.forEach(f=>{
+    const name=f.tags.name||"(unnamed)";
+    const type=f.tags.amenity;
+    html+=`<tr><td>${name}</td><td>${type}</td><td>${(f.lat||f.center?.lat).toFixed(3)}</td><td>${(f.lon||f.center?.lon).toFixed(3)}</td></tr>`;
+  });
+  $("osmTable").innerHTML=html+"</table>";
+}
+
+function plotFacilities(fac,center,res){
+  if(layerFacilities) map.removeLayer(layerFacilities);
+  const g=L.layerGroup();
+  const impact=turf.circle([center[1],center[0]],res.severe_km,{steps:96,units:"kilometers"});
+  fac.forEach(f=>{
+    const lat=f.lat??f.center?.lat;
+    const lon=f.lon??f.center?.lon;
+    if(typeof lat!=="number"||typeof lon!=="number")return;
+    const pt=turf.point([lon,lat]);
+    const inside=turf.booleanPointInPolygon(pt,impact);
+    const color=f.tags.amenity.match(/hospital|clinic/)?'red':
+                f.tags.amenity.match(/school|community/)?'cyan':
+                f.tags.amenity.match(/fire|police/)?'orange':'white';
+    L.circleMarker([lat,lon],{radius:6,color:color,fill:true,fillOpacity:inside?0.6:1})
+      .bindTooltip(`${f.tags.name||f.tags.amenity}${inside?' (inside impact zone)':''}`)
+      .addTo(g);
+  });
+  g.addTo(map); layerFacilities=g;
+}
+
+function haversine(a,b,c,d){
+  const R=6371,dLat=(c-a)*Math.PI/180,dLon=(d-b)*Math.PI/180;
+  const x=Math.sin(dLat/2)**2+Math.cos(a*Math.PI/180)*Math.cos(c*Math.PI/180)*Math.sin(dLon/2)**2;
+  return 2*R*Math.asin(Math.sqrt(x));
+}
+
+async function simulate(){
+  const city=$("city").value.trim();
+  if(!city)return alert("Enter a city first.");
+  $("summary").innerHTML="⏳ Loading NASA & OSM data …";
+  try{
+    const [lat,lon]=await geocode(city);
+    const neo=await getAsteroid();
+    const res=computeImpact(neo.diameter,neo.velocity);
+    drawImpact(lat,lon,res,city);
+    const fac=await getFacilities(lat,lon,50);
+    plotFacilities(fac,[lat,lon],res);
+
+    const hosp=fac.filter(f=>/hospital|clinic/.test(f.tags.amenity));
+    const shel=fac.filter(f=>/school|community/.test(f.tags.amenity));
+    const emerg=fac.filter(f=>/fire|police/.test(f.tags.amenity));
+
+    $("summary").innerHTML=
+     `<b>Asteroid:</b> ${neo.name} (~${neo.diameter.toFixed(0)} m @ ${(neo.velocity/1000).toFixed(1)} km/s)<br>
+      <b>Impact Energy:</b> ${(res.E/4.184e15).toFixed(2)} Mt TNT eq.<br>
+      <b>Equivalent Earthquake:</b> Mw ${res.Mw.toFixed(1)}<br>
+      <b>Severe Damage Radius:</b> ≈ ${res.severe_km.toFixed(1)} km<br>
+      <hr style='border-color:#444'>
+      <b>Critical Infrastructure Summary</b><br>
+      • ${hosp.length} medical facilities found.<br>
+      • ${shel.length} schools/community centres (potential shelters).<br>
+      • ${emerg.length} fire/police stations.<br>
+      <hr style='border-color:#444'>
+      <b>Decision Brief</b><br>
+      • Evacuate population within ${res.severe_km.toFixed(0)} km.<br>
+      • Use ${shel.length} schools outside zone as shelters.<br>
+      • Deploy responders from orange zone.<br>
+      • Use WorldPop & GEBCO overlays to estimate evacuee density and tsunami-prone regions.<br>
+      • Coordinate with national emergency agencies for logistic support.`;
+  }catch(e){
+    $("summary").textContent="⚠ Error: "+(e.message||e);
+    console.error(e);
+  }
+}
+</script>
+</body>
+</html>
